@@ -23,6 +23,8 @@ Functions:
   semantic segmentation annotations.
 - calculate_dice_from_annotations: Calculate the DICE score from two
   annotation documents.
+- calculate_dice_components: Intersection and class areas from two
+  annotation documents, including background from foreground unions.
 
 """
 
@@ -1298,6 +1300,232 @@ def calculate_dice_from_annotations(
     }
 
     return dice_scores, float(weighted_mean_dice)
+
+
+def _labeled_annotation_gdf(ann_doc: dict) -> gpd.GeoDataFrame:
+    """GeoDataFrame of annotation polygons with a string label column."""
+    features = ann_doc.get("features") or []
+    if not features:
+        return gpd.GeoDataFrame(
+            {"label": []},
+            geometry=gpd.GeoSeries([], dtype="geometry"),
+        )
+
+    gdf = gpd.GeoDataFrame.from_features(features)
+    gdf["label"] = gdf["label"].apply(lambda x: x["value"])
+    return gdf
+
+
+def _ignore_geometry(gdf: gpd.GeoDataFrame, ignore_class: str):
+    """Union of ground-truth polygons labeled ``ignore_class``."""
+    ignore_gdf = gdf[gdf["label"] == ignore_class]
+    if len(ignore_gdf) == 0:
+        return None
+
+    ignore_gdf = make_gpd_valid(ignore_gdf)
+    if len(ignore_gdf) == 0:
+        return None
+
+    return shapely.ops.unary_union(ignore_gdf.geometry)
+
+
+def _foreground_gdf(
+    gdf: gpd.GeoDataFrame, classes: list[str], ignore_geom
+) -> gpd.GeoDataFrame:
+    """One valid polygonal row per requested class, ignore area removed."""
+    gdf = gdf[gdf["label"].isin(classes)]
+    if len(gdf) == 0:
+        return gdf
+
+    gdf = make_gpd_valid(gdf)
+    if len(gdf) == 0:
+        return gdf
+
+    gdf = gdf.dissolve(by="label", as_index=False)
+    if ignore_geom is not None and not ignore_geom.is_empty:
+        gdf = _exclude_ignore_area(gdf, ignore_geom)
+    return gdf
+
+
+def _label_geometry(gdf: gpd.GeoDataFrame, label: str):
+    """Dissolved geometry for one label, or None when that label is absent."""
+    if len(gdf) == 0:
+        return None
+
+    rows = gdf[gdf["label"] == label]
+    if len(rows) == 0:
+        return None
+
+    geom = shapely.ops.unary_union(rows.geometry.to_list())
+    if geom is None or geom.is_empty:
+        return None
+    return geom
+
+
+def _area(geom) -> float:
+    if geom is None or geom.is_empty:
+        return 0.0
+    return float(geom.area)
+
+
+def _intersection_area(left, right) -> float:
+    if left is None or right is None or left.is_empty or right.is_empty:
+        return 0.0
+    return float(left.intersection(right).area)
+
+
+def _area_components(
+    intersection: float, gt_area: float, inf_area: float
+) -> dict[str, float]:
+    return {
+        "intersection": float(intersection),
+        "gt_area": float(gt_area),
+        "inf_area": float(inf_area),
+    }
+
+
+def _foreground_union(gdf: gpd.GeoDataFrame):
+    """Union of the foreground polygons, or None when there are none."""
+    if len(gdf) == 0:
+        return None
+
+    union = shapely.ops.unary_union(gdf.geometry.to_list())
+    if union is None or union.is_empty:
+        return None
+    return union
+
+
+def calculate_dice_components(
+    gt_ann_doc: dict,
+    inf_ann_doc: dict,
+    classes: list[str],
+    background: bool = False,
+    image_shape: tuple[int, int] | None = None,
+    ignore_class: str = "ignore",
+) -> dict[str, dict[str, float]]:
+    """Intersection and class areas for two annotation documents.
+
+    Each returned class has ``intersection``, ``gt_area``, and
+    ``inf_area``. Background, when requested, has those same three
+    areas. This function returns those areas only.
+
+    Ground-truth polygons labeled ``ignore_class`` are removed from
+    both documents before any area is measured. Those pixels are left
+    out of every intersection, ground-truth area, and predicted area,
+    including background. ``ignore_class`` cannot also be in
+    ``classes``. Polygons with any other label are dropped.
+
+    Polygons are in slide-pixel coordinates, origin at the top-left,
+    and lie on the slide. Areas are the polygon areas after ignore
+    removal.
+
+    With ``background=True``, ``image_shape`` is ``(width, height)``
+    of that slide. Background is the slide area that no foreground
+    class covers. Foreground is the union of polygons whose labels
+    are in ``classes``. Let ``A`` be ``width * height`` minus the
+    ignore area, ``G`` the ground-truth foreground union, and ``P``
+    the predicted foreground union. Background is:
+
+        gt_area = A - |G|
+        inf_area = A - |P|
+        intersection = A - |G ∪ P|
+
+    Those areas come from the foreground unions. The complement
+    polygon is never built.
+
+    Args:
+        gt_ann_doc (dict): Ground truth annotation document, GeoJSON.
+        inf_ann_doc (dict): Inference annotation document, GeoJSON.
+        classes (list[str]): Foreground classes to measure.
+        background (bool, optional): Include a ``"background"`` entry.
+            Defaults to False.
+        image_shape (tuple[int, int] | None, optional): ``(width,
+            height)`` of the slide. Required when ``background`` is
+            True.
+        ignore_class (str, optional): Ground-truth label excluded from
+            every area. Defaults to ``"ignore"``.
+
+    Raises:
+        ValueError: If ``ignore_class`` is in ``classes``, if
+            ``background`` is True while ``"background"`` is also in
+            ``classes``, or if ``background`` is True without a
+            positive ``image_shape``.
+
+    Returns:
+        dict[str, dict[str, float]]: One entry per class, in the given
+            order, then ``"background"`` when requested.
+
+    """
+    if ignore_class in classes:
+        raise ValueError(
+            f"ignore_class {ignore_class!r} cannot also be in classes."
+        )
+    if background and "background" in classes:
+        raise ValueError(
+            "background=True adds a 'background' entry computed from "
+            "the foreground unions. Remove 'background' from classes."
+        )
+
+    slide_area = None
+    if background:
+        if image_shape is None or len(image_shape) != 2:
+            raise ValueError(
+                "image_shape=(width, height) is required when "
+                "background=True."
+            )
+        width, height = (float(image_shape[0]), float(image_shape[1]))
+        if width <= 0 or height <= 0:
+            raise ValueError(
+                "image_shape width and height must be positive, "
+                f"got {image_shape}."
+            )
+        slide_area = width * height
+
+    gt_gdf = _labeled_annotation_gdf(gt_ann_doc)
+    inf_gdf = _labeled_annotation_gdf(inf_ann_doc)
+    ignore_geom = _ignore_geometry(gt_gdf, ignore_class)
+    gt_gdf = _foreground_gdf(gt_gdf, classes, ignore_geom)
+    inf_gdf = _foreground_gdf(inf_gdf, classes, ignore_geom)
+
+    components = {}
+    for label in classes:
+        gt_geom = _label_geometry(gt_gdf, label)
+        inf_geom = _label_geometry(inf_gdf, label)
+        components[label] = _area_components(
+            _intersection_area(gt_geom, inf_geom),
+            _area(gt_geom),
+            _area(inf_geom),
+        )
+
+    if not background:
+        return components
+
+    valid_area = slide_area
+    if ignore_geom is not None and not ignore_geom.is_empty:
+        valid_area -= _area(ignore_geom)
+
+    gt_union = _foreground_union(gt_gdf)
+    inf_union = _foreground_union(inf_gdf)
+    covered = [geom for geom in (gt_union, inf_union) if geom is not None]
+    if not covered:
+        union_area = 0.0
+    elif len(covered) == 1:
+        union_area = _area(covered[0])
+    else:
+        union_area = _area(shapely.ops.unary_union(covered))
+
+    def _background_area(remainder: float) -> float:
+        remainder = float(remainder)
+        if remainder < 0.0 and remainder > -1e-6:
+            return 0.0
+        return remainder
+
+    components["background"] = _area_components(
+        _background_area(valid_area - union_area),
+        _background_area(valid_area - _area(gt_union)),
+        _background_area(valid_area - _area(inf_union)),
+    )
+    return components
 
 
 def get_mag_and_mm_px(
